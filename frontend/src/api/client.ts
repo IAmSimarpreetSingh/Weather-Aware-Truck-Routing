@@ -4,6 +4,8 @@ import type {
   GeocodeCandidate,
   GeocodeResponse,
   HeatmapResponse,
+  UsageReport,
+  UsageWindow,
 } from "./types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
@@ -73,4 +75,18 @@ export async function fetchHeatmap(
     throw new ApiRequestError(res.status, await parseErrorDetail(res));
   }
   return (await res.json()) as HeatmapResponse;
+}
+
+export async function fetchUsageReport(
+  windowRange: UsageWindow = "24h",
+  signal?: AbortSignal
+): Promise<UsageReport> {
+  const res = await fetch(
+    `${API_BASE}/api/usage/?window=${encodeURIComponent(windowRange)}`,
+    { signal }
+  );
+  if (!res.ok) {
+    throw new ApiRequestError(res.status, await parseErrorDetail(res));
+  }
+  return (await res.json()) as UsageReport;
 }

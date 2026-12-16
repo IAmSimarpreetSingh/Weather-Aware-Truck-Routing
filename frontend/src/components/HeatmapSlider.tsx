@@ -7,8 +7,10 @@ interface HeatmapSliderProps {
   hour: number;
   originTimezone: string;
   isLoading: boolean;
+  isExpired?: boolean;
   errorMessage: string | null;
   onChangeHour: (hour: number) => void;
+  onRefreshExpired?: () => void;
 }
 
 export function computeAvailableHours(heatmap: HeatmapResponse | null): boolean[] {
@@ -49,8 +51,10 @@ export function HeatmapSlider({
   hour,
   originTimezone,
   isLoading,
+  isExpired = false,
   errorMessage,
   onChangeHour,
+  onRefreshExpired,
 }: HeatmapSliderProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const availableHours = useMemo(() => computeAvailableHours(heatmap), [heatmap]);
@@ -128,10 +132,28 @@ export function HeatmapSlider({
         </div>
 
         <div className="heatmap-slider-controls">
-          {errorMessage && (
+          {isExpired ? (
             <span className="heatmap-error-pill" role="status">
-              Heatmap unavailable: {errorMessage}
+              Weather heatmap expired. Existing routes remain valid.
+              {onRefreshExpired && (
+                <>
+                  {" "}
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={onRefreshExpired}
+                  >
+                    Refresh weather
+                  </button>
+                </>
+              )}
             </span>
+          ) : (
+            errorMessage && (
+              <span className="heatmap-error-pill" role="status">
+                Heatmap unavailable: {errorMessage}
+              </span>
+            )
           )}
           <button
             type="button"

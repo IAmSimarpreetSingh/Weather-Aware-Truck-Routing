@@ -369,11 +369,9 @@ def analyze_trip(
     routing_provider = "openrouteservice"
 
     trip_warnings: list[str] = list(route_warnings)
-    if len(routes_to_evaluate) < 3:
+    if len(routes_to_evaluate) == 1:
         trip_warnings.append(
-            f"Only {len(routes_to_evaluate)} distinct route"
-            f"{'' if len(routes_to_evaluate) == 1 else 's'} found from "
-            "OpenRouteService."
+            "Only 1 distinct route found from OpenRouteService."
         )
     if any_beyond_horizon:
         trip_warnings.append(

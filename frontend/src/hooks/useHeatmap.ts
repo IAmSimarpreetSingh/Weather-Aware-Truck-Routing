@@ -1,13 +1,13 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ApiRequestError, fetchHeatmap } from "../api/client";
 import type { HeatmapResponse } from "../api/types";
 
 export function useHeatmap(
   analysisId: string | null | undefined,
-  onExpired?: () => void
+  onRegenerateAnalysis?: () => void
 ) {
-  const retriedIdsRef = useRef<Set<string>>(new Set());
+  const refreshedIdsRef = useRef<Set<string>>(new Set());
 
   const query = useQuery<HeatmapResponse, ApiRequestError | Error>({
     queryKey: ["heatmap", analysisId],
@@ -22,18 +22,36 @@ export function useHeatmap(
     },
   });
 
-  useEffect(() => {
-    if (
-      analysisId &&
-      query.error instanceof ApiRequestError &&
-      query.error.status === 410 &&
-      onExpired &&
-      !retriedIdsRef.current.has(analysisId)
-    ) {
-      retriedIdsRef.current.add(analysisId);
-      onExpired();
-    }
-  }, [analysisId, query.error, onExpired]);
+  const isExpired =
+    Boolean(analysisId) &&
+    query.error instanceof ApiRequestError &&
+    query.error.status === 410;
 
-  return query;
+  // Keep existing routes visible on 410 instead of looping automatic route re-runs;
+  // allow a guarded explicit refresh only once per expired analysisId.
+  useEffect(() => {
+    if (!analysisId) {
+      return;
+    }
+    if (query.isSuccess) {
+      refreshedIdsRef.current.delete(analysisId);
+    }
+  }, [analysisId, query.isSuccess]);
+
+  const refreshAnalysis = useCallback(() => {
+    if (!analysisId || !onRegenerateAnalysis) {
+      return;
+    }
+    if (refreshedIdsRef.current.has(analysisId)) {
+      return;
+    }
+    refreshedIdsRef.current.add(analysisId);
+    onRegenerateAnalysis();
+  }, [analysisId, onRegenerateAnalysis]);
+
+  return {
+    ...query,
+    isExpired,
+    refreshAnalysis,
+  };
 }

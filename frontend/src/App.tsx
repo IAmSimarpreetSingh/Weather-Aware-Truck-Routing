@@ -3,6 +3,7 @@ import { CheckpointTable } from "./components/CheckpointTable";
 import { HeatmapSlider } from "./components/HeatmapSlider";
 import { RouteList } from "./components/RouteList";
 import { TripForm } from "./components/TripForm";
+import { UsageDashboard } from "./components/UsageDashboard";
 import { useAnalyzeTrip } from "./hooks/useAnalyzeTrip";
 import { useHeatmap } from "./hooks/useHeatmap";
 import "./App.css";
@@ -23,6 +24,7 @@ export function App() {
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
   const [hoveredRouteId, setHoveredRouteId] = useState<string | null>(null);
   const [heatmapHour, setHeatmapHour] = useState<number>(0);
+  const [showUsage, setShowUsage] = useState<boolean>(false);
 
   useEffect(() => {
     if (!analysis) {
@@ -60,9 +62,18 @@ export function App() {
             Compare up to 3 truck routes using arrival-time checkpoint weather, adjusted for your load weight.
           </p>
         </div>
+        <button
+          type="button"
+          className="header-usage-btn"
+          onClick={() => setShowUsage((prev) => !prev)}
+          aria-expanded={showUsage}
+        >
+          {showUsage ? "Hide API Usage" : "API Usage"}
+        </button>
       </header>
 
       <main className="app-layout">
+        {showUsage && <UsageDashboard onClose={() => setShowUsage(false)} />}
         <div className="workspace-top">
           <aside className="sidebar">
             <TripForm isSubmitting={isLoading} onSubmit={submit} />
@@ -106,8 +117,10 @@ export function App() {
                     hour={heatmapHour}
                     originTimezone={analysis.origin_timezone}
                     isLoading={heatmapQuery.isPending}
+                    isExpired={heatmapQuery.isExpired}
                     errorMessage={heatmapErrorMessage}
                     onChangeHour={setHeatmapHour}
+                    onRefreshExpired={heatmapQuery.refreshAnalysis}
                   />
                 </div>
               )}

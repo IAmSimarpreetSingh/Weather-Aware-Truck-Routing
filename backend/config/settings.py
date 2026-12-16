@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -9,11 +10,16 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env", override=False)
 
+IS_TESTING = (
+    "pytest" in sys.modules
+    or os.environ.get("DJANGO_TESTING", "").lower() in {"1", "true"}
+)
+
 DEBUG = os.environ.get("DEBUG", "false").lower() in {"1", "true", "yes"}
 
 _secret = os.environ.get("DJANGO_SECRET_KEY", "").strip()
 if not _secret:
-    if DEBUG:
+    if DEBUG or IS_TESTING:
         _secret = "dev-insecure-secret-key"
     else:
         raise ImproperlyConfigured(
@@ -23,10 +29,6 @@ SECRET_KEY = _secret
 
 _raw_hosts = os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1")
 ALLOWED_HOSTS = [h.strip() for h in _raw_hosts.split(",") if h.strip()]
-_render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
-if _render_host and _render_host not in ALLOWED_HOSTS:
-    ALLOWED_HOSTS.append(_render_host)
-
 _render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
 if _render_host and _render_host not in ALLOWED_HOSTS:
     ALLOWED_HOSTS.append(_render_host)
@@ -84,13 +86,23 @@ DATABASES = {
 }
 
 REDIS_URL = os.environ.get("REDIS_URL", "").strip()
-if REDIS_URL:
+if IS_TESTING:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "trucking-test-cache",
+        }
+    }
+elif REDIS_URL:
     CACHES = {
         "default": {
             "BACKEND": "django_redis.cache.RedisCache",
             "LOCATION": REDIS_URL,
             "OPTIONS": {
                 "CLIENT_CLASS": "django_redis.client.DefaultClient",
+                "IGNORE_EXCEPTIONS": True,
+                "SOCKET_CONNECT_TIMEOUT": 2,
+                "SOCKET_TIMEOUT": 2,
             },
         }
     }
@@ -144,6 +156,28 @@ ORS_BASE_URL = os.environ.get(
 ORS_GEOCODE_BASE_URL = os.environ.get(
     "ORS_GEOCODE_BASE_URL", "https://api.heigit.org/pelias/v1"
 ).strip().rstrip("/")
+
+# Cache, Rate Limiting & Singleflight Settings
+ORS_ROUTE_CACHE_TTL_SECONDS = int(
+    os.environ.get("ORS_ROUTE_CACHE_TTL_SECONDS", str(24 * 3600))
+)
+ORS_GEOCODE_CACHE_TTL_SECONDS = int(
+    os.environ.get("ORS_GEOCODE_CACHE_TTL_SECONDS", str(30 * 24 * 3600))
+)
+ORS_DIRECTIONS_RPM = int(os.environ.get("ORS_DIRECTIONS_RPM", "35"))
+ORS_GEOCODE_RPM = int(os.environ.get("ORS_GEOCODE_RPM", "90"))
+ORS_PROVIDER_DIRECTIONS_RPM = 40
+ORS_PROVIDER_DIRECTIONS_QUOTA = 2000
+ORS_PROVIDER_GEOCODE_RPM = 100
+ORS_PROVIDER_GEOCODE_QUOTA = 3000
+ORS_MAX_DIRECTIONS_VARIANTS = int(os.environ.get("ORS_MAX_DIRECTIONS_VARIANTS", "2"))
+ORS_SINGLEFLIGHT_WAIT_SECONDS = float(
+    os.environ.get("ORS_SINGLEFLIGHT_WAIT_SECONDS", "25.0")
+)
+ORS_SINGLEFLIGHT_LOCK_SECONDS = int(
+    os.environ.get("ORS_SINGLEFLIGHT_LOCK_SECONDS", "35")
+)
+USAGE_DASHBOARD_TOKEN = os.environ.get("USAGE_DASHBOARD_TOKEN", "").strip()
 
 CONNECT_TIMEOUT_SECONDS = float(os.environ.get("CONNECT_TIMEOUT_SECONDS", "5.0"))
 ORS_TIMEOUT_SECONDS = float(os.environ.get("ORS_TIMEOUT_SECONDS", "30.0"))

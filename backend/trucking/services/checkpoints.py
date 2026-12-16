@@ -31,6 +31,7 @@ def default_interval_miles(total_miles: float) -> float:
 def build_checkpoints(
     coords: Sequence[LatLon],
     interval_miles: float | None = None,
+    max_checkpoints: int | None = 12,
 ) -> list[Checkpoint]:
     """Place checkpoints at origin, every N miles, and destination with cell lengths."""
     if not coords:
@@ -62,6 +63,13 @@ def build_checkpoints(
         sample_miles.append(next_mile)
         next_mile += step
     sample_miles.append(total_miles)
+
+    if interval_miles is None and max_checkpoints is not None and max_checkpoints >= 2:
+        if len(sample_miles) > max_checkpoints:
+            capped_step = total_miles / (max_checkpoints - 1)
+            sample_miles = [i * capped_step for i in range(max_checkpoints - 1)] + [
+                total_miles
+            ]
 
     n = len(sample_miles)
     checkpoints: list[Checkpoint] = []

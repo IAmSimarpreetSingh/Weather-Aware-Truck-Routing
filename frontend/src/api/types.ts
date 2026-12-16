@@ -110,3 +110,97 @@ export interface HeatmapResponse {
   step_hours: number;
   points: HeatmapPoint[];
 }
+
+export type UsageWindow = "1h" | "24h" | "7d";
+
+export interface EndpointUsageRow {
+  endpoint: "directions" | "geocode";
+  actual_requests: number;
+  successful_requests: number;
+  failed_requests: number;
+  upstream_429_count?: number;
+  locally_rejected_count?: number;
+  rate_limited_count: number;
+  retry_count: number;
+  cache_hits: number;
+  cache_hit_ratio: number;
+  avg_response_ms: number;
+  app_rpm_limit: number;
+  provider_rpm_limit: number;
+  provider_quota_limit: number;
+}
+
+export interface LastRateLimitError {
+  timestamp_utc: string;
+  request_id: string;
+  endpoint: string;
+  variant: string;
+  error_category: string;
+  rate_limit_source: string;
+  status_code: number | null;
+  reached_heigit: boolean;
+  retry_after_seconds: number | null;
+}
+
+export interface ObservedQuotaSnapshot {
+  limit: number | null;
+  remaining: number | null;
+  reset_epoch: number | null;
+  observed_at_utc: string;
+}
+
+export interface UsageTimelineBucket {
+  bucket_utc: string;
+  directions: number;
+  geocode: number;
+  cache_hits: number;
+  rate_limited: number;
+  locally_rejected?: number;
+}
+
+export interface UsageReport {
+  window: UsageWindow;
+  window_minutes: number;
+  generated_at_utc: string;
+  rate_limiter: {
+    redis_configured: boolean;
+    redis_healthy: boolean | null;
+    global_rate_limit_enforced: boolean;
+    mode: "redis_global" | "process_local_not_global";
+    redis_cooldown_status?: "active" | "inactive" | "unavailable";
+    current_minute_directions_count: number;
+    current_minute_geocode_count: number;
+  };
+  limits: {
+    directions: { app_rpm: number; provider_rpm: number; provider_quota: number };
+    geocode: { app_rpm: number; provider_rpm: number; provider_quota: number };
+  };
+  summary: {
+    total_actual_ors_requests: number;
+    logical_requests?: number;
+    directions_requests: number;
+    geocode_requests: number;
+    successful_requests: number;
+    failed_requests: number;
+    http_429_count: number;
+    locally_rejected_count?: number;
+    app_throttled_count: number;
+    app_rate_limit_count?: number;
+    redis_rate_limit_count?: number;
+    redis_cooldown_rejections?: number;
+    retry_count: number;
+    avg_response_ms: number;
+    cache_hits: number;
+    cache_misses: number;
+    cache_hit_ratio: number;
+    latest_observed_remaining_quota: number | null;
+    requests_per_minute: number;
+  };
+  last_rate_limit_error?: LastRateLimitError | null;
+  provider_observed_quota: {
+    directions: ObservedQuotaSnapshot | null;
+    geocode: ObservedQuotaSnapshot | null;
+  };
+  by_endpoint: EndpointUsageRow[];
+  timeline: UsageTimelineBucket[];
+}

@@ -4,7 +4,7 @@ services:
     runtime: python
     rootDir: backend
     buildCommand: pip install -r requirements.txt && DJANGO_SECRET_KEY=collectstatic-build-placeholder python manage.py collectstatic --noinput
-    startCommand: sh -c 'python manage.py migrate --noinput && if [ -z "$REDIS_URL" ]; then python manage.py createcachetable; fi && exec gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 60'
+    startCommand: sh -c 'python manage.py migrate --noinput && if [ -z "$REDIS_URL" ]; then python manage.py createcachetable; fi && exec gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 90'
     healthCheckPath: /api/health/
     envVars:
       - key: DJANGO_SECRET_KEY
@@ -13,6 +13,14 @@ services:
         value: "false"
       - key: ALLOWED_HOSTS
         value: ".onrender.com"
+      - key: ORS_DIRECTIONS_RPM
+        value: "35"
+      - key: ORS_GEOCODE_RPM
+        value: "90"
+      - key: ORS_ROUTE_CACHE_TTL_SECONDS
+        value: "86400"
+      - key: ORS_MAX_DIRECTIONS_VARIANTS
+        value: "2"
       - key: FORECAST_HORIZON_DAYS
         value: "16"
       - key: WIND_BASIS

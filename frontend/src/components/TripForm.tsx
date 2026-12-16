@@ -41,7 +41,7 @@ function LocationAutocompleteInput({
   const showMenu =
     state.dropdownOpen &&
     !state.selected &&
-    state.text.trim().length >= 2 &&
+    state.text.trim().length >= 3 &&
     (isFetching || candidates.length > 0);
 
   return (

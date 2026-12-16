@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from typing import Any, Sequence
+from urllib.parse import urlparse
 
 import httpx
 from django.conf import settings
@@ -26,6 +28,7 @@ from .base import (
     RawRoute,
     request_json_with_retry,
 )
+from .ors_guard import execute_singleflight, record_ors_telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -34,8 +37,14 @@ _LB_TO_METRIC_TONNES = 0.000453592
 _SHORT_ROUTE_ALTERNATIVES_MAX_MILES = 60.0
 _DUPLICATE_DISTANCE_MILES = 200.0 / METERS_PER_MILE
 _DUPLICATE_RATIO_THRESHOLD = 0.90
-GEOCODE_CACHE_TTL_SECONDS = 30 * 24 * 3600
-ROUTE_CACHE_TTL_SECONDS = 3600
+
+
+def _geocode_cache_ttl() -> int:
+    return int(getattr(settings, "ORS_GEOCODE_CACHE_TTL_SECONDS", 30 * 24 * 3600))
+
+
+def _route_cache_ttl() -> int:
+    return int(getattr(settings, "ORS_ROUTE_CACHE_TTL_SECONDS", 24 * 3600))
 
 
 def _sample_points(
@@ -74,7 +83,7 @@ def is_duplicate_route(
 
 
 def _is_no_route_or_restriction_error(exc: ProviderError) -> bool:
-    if exc.status_code in {401, 403, 410, 504}:
+    if exc.status_code in {401, 403, 410, 429, 504}:
         return False
     msg = f"{exc} {exc.upstream_detail}".lower()
     return (
@@ -99,7 +108,6 @@ def _build_profile_from_segments(
     profile: list[tuple[float, float]] = [(0.0, 0.0)]
     cum_miles = 0.0
     cum_seconds = 0.0
-    max_wp_idx = len(coords) - 1
     has_steps = False
 
     for seg in segments:
@@ -109,13 +117,9 @@ def _build_profile_from_segments(
             for step in steps:
                 dist_m = float(step.get("distance", 0.0))
                 dur_s = float(step.get("duration", 0.0))
-                way_pts = step.get("way_points") or []
                 cum_miles += dist_m * _METERS_TO_MILES
                 cum_seconds += dur_s
-                if len(way_pts) == 2 and 0 <= int(way_pts[1]) <= max_wp_idx:
-                    profile.append((cum_miles, cum_seconds))
-                else:
-                    profile.append((cum_miles, cum_seconds))
+                profile.append((cum_miles, cum_seconds))
         else:
             cum_miles += float(seg.get("distance", 0.0)) * _METERS_TO_MILES
             cum_seconds += float(seg.get("duration", 0.0))
@@ -140,7 +144,7 @@ def _build_profile_from_segments(
 
 
 class OrsGeocodingProvider:
-    """OpenRouteService Pelias geocoding adapter with 30-day cache."""
+    """OpenRouteService Pelias geocoding adapter with 30-day cache and singleflight."""
 
     def __init__(
         self,
@@ -163,6 +167,17 @@ class OrsGeocodingProvider:
         )
         self.use_cache = use_cache
 
+    @property
+    def search_url(self) -> str:
+        return f"{self.base_url}/search"
+
+    @staticmethod
+    def _cache_key(normalized_query: str, limit: int) -> str:
+        digest = hashlib.sha256(
+            f"{normalized_query.lower()}:{limit}".encode("utf-8")
+        ).hexdigest()[:24]
+        return f"geocode:ors:v1:{digest}"
+
     def geocode(self, query: str, limit: int = 5) -> list[GeocodeCandidate]:
         cleaned = " ".join(query.strip().split())
         if not cleaned:
@@ -170,47 +185,104 @@ class OrsGeocodingProvider:
         if not self.api_key:
             raise ProviderError("ORS_API_KEY is not configured in backend/.env.")
 
-        digest = hashlib.sha256(f"{cleaned.lower()}:{limit}".encode("utf-8")).hexdigest()[:24]
-        cache_key = f"geocode:ors:v1:{digest}"
-        if self.use_cache:
-            cached = cache.get(cache_key)
-            if cached is not None:
-                return [GeocodeCandidate(**item) for item in cached]
+        parsed_url = urlparse(self.search_url)
+        url_path = f"{parsed_url.netloc}{parsed_url.path}" or "/search"
+        cache_key = self._cache_key(cleaned, limit)
 
-        url = f"{self.base_url}/search"
-        params = {"api_key": self.api_key, "text": cleaned, "size": limit}
-        if self._client is not None:
-            data = request_json_with_retry(
-                self._client,
-                "GET",
-                url,
-                params=params,
-                timeout=self.timeout,
-                connect_timeout=self.connect_timeout,
-                provider_label="OpenRouteService",
-                operation="geocoding",
+        def _lookup() -> list[GeocodeCandidate] | None:
+            if not self.use_cache:
+                return None
+            cached = cache.get(cache_key)
+            if cached is None:
+                return None
+            return [GeocodeCandidate(**item) for item in cached]
+
+        cached_now = _lookup()
+        if cached_now is not None:
+            record_ors_telemetry(
+                endpoint="geocode",
+                url_path=url_path,
+                http_method="GET",
+                variant="search",
+                status_code=200,
+                duration_ms=0.0,
+                attempt=0,
+                is_cache_hit=True,
+                success=True,
             )
-        else:
-            with httpx.Client() as client:
+            return cached_now
+
+        def _fetch() -> list[GeocodeCandidate]:
+            params = {"api_key": self.api_key, "text": cleaned, "size": limit}
+            if self._client is not None:
                 data = request_json_with_retry(
-                    client,
+                    self._client,
                     "GET",
-                    url,
+                    self.search_url,
                     params=params,
                     timeout=self.timeout,
                     connect_timeout=self.connect_timeout,
+                    rate_limit_retries=3,
+                    backoff_base=1.0,
                     provider_label="OpenRouteService",
                     operation="geocoding",
+                    telemetry_endpoint="geocode",
+                    telemetry_variant="search",
+                    rate_limit_endpoint="geocode",
                 )
-        results = self.parse_response(data)
-        if self.use_cache:
-            cache.set(
-                cache_key,
-                [
-                    {"label": c.label, "lat": c.lat, "lon": c.lon, "country": c.country}
-                    for c in results
-                ],
-                timeout=GEOCODE_CACHE_TTL_SECONDS,
+            else:
+                with httpx.Client() as client:
+                    data = request_json_with_retry(
+                        client,
+                        "GET",
+                        self.search_url,
+                        params=params,
+                        timeout=self.timeout,
+                        connect_timeout=self.connect_timeout,
+                        rate_limit_retries=3,
+                        backoff_base=1.0,
+                        provider_label="OpenRouteService",
+                        operation="geocoding",
+                        telemetry_endpoint="geocode",
+                        telemetry_variant="search",
+                        rate_limit_endpoint="geocode",
+                    )
+            results = self.parse_response(data)
+            if self.use_cache and results:
+                cache.set(
+                    cache_key,
+                    [
+                        {
+                            "label": c.label,
+                            "lat": c.lat,
+                            "lon": c.lon,
+                            "country": c.country,
+                        }
+                        for c in results
+                    ],
+                    timeout=_geocode_cache_ttl(),
+                )
+            return results
+
+        results, coalesced = execute_singleflight(
+            cache_key,
+            _fetch,
+            cache_lookup_fn=_lookup,
+            use_redis_lock=self.use_cache,
+            telemetry_endpoint="geocode",
+            url_path=url_path,
+        )
+        if coalesced:
+            record_ors_telemetry(
+                endpoint="geocode",
+                url_path=url_path,
+                http_method="GET",
+                variant="search",
+                status_code=200,
+                duration_ms=0.0,
+                attempt=0,
+                is_cache_hit=True,
+                success=True,
             )
         return results
 
@@ -275,7 +347,7 @@ class OrsRoutingProvider:
     ) -> str:
         load_bucket_lb = int(round(load_lb / 1000.0)) * 1000
         key_raw = (
-            f"ors:{origin[0]:.4f},{origin[1]:.4f}->"
+            f"ors:driving-hgv:{origin[0]:.4f},{origin[1]:.4f}->"
             f"{destination[0]:.4f},{destination[1]:.4f}:{load_bucket_lb}:{alternatives}"
         )
         digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:24]
@@ -295,8 +367,6 @@ class OrsRoutingProvider:
         avoid_features: list[str] | None = None,
         alternative_routes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        # Omit turn-by-turn text instructions & extra_info to keep long-haul ORS responses fast/small;
-        # geometry, summary, and segments remain intact.
         body: dict[str, Any] = {
             "coordinates": [
                 [origin[1], origin[0]],
@@ -318,7 +388,22 @@ class OrsRoutingProvider:
         body["options"] = options
         return body
 
-    def _post(self, body: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+    def _post(
+        self,
+        body: dict[str, Any],
+        timeout_s: float,
+        *,
+        variant_tag: str = "",
+        call_counter: tuple[threading.Lock, list[int]] | None = None,
+    ) -> dict[str, Any]:
+        if call_counter is not None:
+            lock, counts = call_counter
+            with lock:
+                counts[0] += 1
+                call_num = counts[0]
+            msg = f"[ORS outgoing #{call_num}/3] POST {self.directions_url} variant={variant_tag}"
+            print(msg, flush=True)
+            logger.info(msg)
         headers = {
             "Authorization": self.api_key,
             "Content-Type": "application/json; charset=utf-8",
@@ -334,9 +419,13 @@ class OrsRoutingProvider:
                 timeout=timeout_s,
                 connect_timeout=self.connect_timeout,
                 retries=1,
-                rate_limit_retries=2,
+                rate_limit_retries=3,
+                backoff_base=1.0,
                 provider_label="OpenRouteService",
                 operation="routing",
+                telemetry_endpoint="directions",
+                telemetry_variant=variant_tag,
+                rate_limit_endpoint="directions",
             )
         with httpx.Client() as client:
             return request_json_with_retry(
@@ -348,9 +437,13 @@ class OrsRoutingProvider:
                 timeout=timeout_s,
                 connect_timeout=self.connect_timeout,
                 retries=1,
-                rate_limit_retries=2,
+                rate_limit_retries=3,
+                backoff_base=1.0,
                 provider_label="OpenRouteService",
                 operation="routing",
+                telemetry_endpoint="directions",
+                telemetry_variant=variant_tag,
+                rate_limit_endpoint="directions",
             )
 
     def _parse_geojson(
@@ -368,6 +461,8 @@ class OrsRoutingProvider:
             if len(coords) < 2:
                 continue
             dist_miles, dur_seconds, profile = _build_profile_from_segments(feat, coords)
+            if dist_miles <= 0:
+                continue
             suffix = f" #{idx + 1}" if len(features) > 1 else ""
             routes.append(
                 RawRoute(
@@ -395,6 +490,7 @@ class OrsRoutingProvider:
         timings_sink: list[dict[str, Any]],
         avoid_features: list[str] | None = None,
         alternative_routes: dict[str, Any] | None = None,
+        call_counter: tuple[threading.Lock, list[int]] | None = None,
     ) -> list[RawRoute]:
         remaining = deadline - time.monotonic()
         if remaining <= 0.5:
@@ -417,11 +513,15 @@ class OrsRoutingProvider:
             alternative_routes=alternative_routes,
         )
         try:
-            data = self._post(body, timeout_s=req_timeout)
+            data = self._post(
+                body, timeout_s=req_timeout, variant_tag=tag, call_counter=call_counter
+            )
             parsed = self._parse_geojson(data, label_prefix)
             if parsed:
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                timings_sink.append({"variant": tag, "elapsed_ms": elapsed_ms, "status": "ok", "routes": len(parsed)})
+                timings_sink.append(
+                    {"variant": tag, "elapsed_ms": elapsed_ms, "status": "ok", "routes": len(parsed)}
+                )
                 logger.info("ORS variant=%s elapsed=%.1fms routes=%d", tag, elapsed_ms, len(parsed))
                 return parsed
             if weight_tonnes is not None and weight_tonnes > 0:
@@ -435,14 +535,21 @@ class OrsRoutingProvider:
                         avoid_features=avoid_features,
                         alternative_routes=alternative_routes,
                     )
-                    data_retry = self._post(no_weight_body, timeout_s=min(self.timeout, rem2))
+                    data_retry = self._post(
+                        no_weight_body,
+                        timeout_s=min(self.timeout, rem2),
+                        variant_tag=f"{tag}:no_weight",
+                        call_counter=call_counter,
+                    )
                     warn = (
                         f"Truck weight restriction ({weight_tonnes:.1f} t) could not be "
                         "satisfied; route computed without weight restriction.",
                     )
                     res = self._parse_geojson(data_retry, label_prefix, warnings=warn)
                     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                    timings_sink.append({"variant": f"{tag}:no_weight", "elapsed_ms": elapsed_ms, "status": "ok", "routes": len(res)})
+                    timings_sink.append(
+                        {"variant": f"{tag}:no_weight", "elapsed_ms": elapsed_ms, "status": "ok", "routes": len(res)}
+                    )
                     return res
             return []
         except (RateLimitError, ProviderAuthError, ProviderTimeoutError) as exc:
@@ -476,14 +583,21 @@ class OrsRoutingProvider:
                     alternative_routes=alternative_routes,
                 )
                 try:
-                    data_retry = self._post(no_weight_body, timeout_s=min(self.timeout, rem2))
+                    data_retry = self._post(
+                        no_weight_body,
+                        timeout_s=min(self.timeout, rem2),
+                        variant_tag=f"{tag}:no_weight",
+                        call_counter=call_counter,
+                    )
                     warn = (
                         f"Truck weight restriction ({weight_tonnes:.1f} t) was not "
                         "applied because no compliant route was found.",
                     )
                     res = self._parse_geojson(data_retry, label_prefix, warnings=warn)
                     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                    timings_sink.append({"variant": f"{tag}:no_weight", "elapsed_ms": elapsed_ms, "status": "ok", "routes": len(res)})
+                    timings_sink.append(
+                        {"variant": f"{tag}:no_weight", "elapsed_ms": elapsed_ms, "status": "ok", "routes": len(res)}
+                    )
                     return res
                 except (RateLimitError, ProviderAuthError, ProviderTimeoutError):
                     raise
@@ -491,8 +605,6 @@ class OrsRoutingProvider:
                     if _is_no_route_or_restriction_error(retry_exc):
                         return []
                     raise
-            if alternative_routes is not None and _is_no_route_or_restriction_error(exc):
-                return []
             if _is_no_route_or_restriction_error(exc):
                 return []
             raise
@@ -504,6 +616,8 @@ class OrsRoutingProvider:
         for route in incoming:
             if len(distinct) >= target:
                 break
+            if len(route.coordinates) < 2 or route.distance_miles <= 0:
+                continue
             if any(is_duplicate_route(route.coordinates, ex.coordinates) for ex in distinct):
                 continue
             distinct.append(
@@ -519,6 +633,69 @@ class OrsRoutingProvider:
                 )
             )
 
+    @classmethod
+    def _serialize_routes(
+        cls, routes: Sequence[RawRoute], partial_warning: str | None = None
+    ) -> dict[str, Any]:
+        return {
+            "partial_warning": partial_warning,
+            "routes": [
+                {
+                    "route_id": r.route_id,
+                    "summary": r.summary,
+                    "distance_miles": r.distance_miles,
+                    "duration_seconds": r.duration_seconds,
+                    "coordinates": r.coordinates,
+                    "distance_duration_profile": r.distance_duration_profile,
+                    "provider_name": r.provider_name,
+                    "warnings": list(r.warnings),
+                }
+                for r in routes
+            ],
+        }
+
+    @classmethod
+    def _deserialize_routes(
+        cls, payload: Any
+    ) -> tuple[list[RawRoute], str | None] | None:
+        if isinstance(payload, dict) and "routes" in payload:
+            raw_items = payload.get("routes") or []
+            partial_w = payload.get("partial_warning")
+        elif isinstance(payload, list):
+            raw_items = payload
+            partial_w = None
+        else:
+            return None
+
+        if not raw_items:
+            return None
+
+        routes: list[RawRoute] = []
+        for item in raw_items:
+            coords = [tuple(pt) for pt in (item.get("coordinates") or [])]
+            dist = float(item.get("distance_miles") or 0.0)
+            if len(coords) < 2 or dist <= 0:
+                continue
+            routes.append(
+                RawRoute(
+                    route_id=item["route_id"],
+                    summary=item["summary"],
+                    distance_miles=dist,
+                    duration_seconds=float(item["duration_seconds"]),
+                    coordinates=coords,
+                    distance_duration_profile=(
+                        [tuple(pt) for pt in item["distance_duration_profile"]]
+                        if item.get("distance_duration_profile")
+                        else None
+                    ),
+                    provider_name=item.get("provider_name") or cls.PROVIDER_NAME,
+                    warnings=tuple(item.get("warnings") or ()),
+                )
+            )
+        if not routes:
+            return None
+        return routes, partial_w
+
     def fetch_routes(
         self,
         origin: tuple[float, float],
@@ -530,208 +707,257 @@ class OrsRoutingProvider:
         if not self.api_key:
             raise ProviderAuthError("ORS_API_KEY is not configured in backend/.env.")
 
+        parsed_url = urlparse(self.directions_url)
+        url_path = f"{parsed_url.netloc}{parsed_url.path}" or "/v2/directions/driving-hgv/geojson"
         cache_key = self._route_cache_key(origin, destination, load_lb, alternatives)
-        if self.use_cache:
-            cached = cache.get(cache_key)
-            if cached is not None:
-                self.last_request_timings = []
-                self.last_partial_warning = None
-                return [
-                    RawRoute(
-                        route_id=item["route_id"],
-                        summary=item["summary"],
-                        distance_miles=item["distance_miles"],
-                        duration_seconds=item["duration_seconds"],
-                        coordinates=[tuple(pt) for pt in item["coordinates"]],
-                        distance_duration_profile=(
-                            [tuple(pt) for pt in item["distance_duration_profile"]]
-                            if item.get("distance_duration_profile")
-                            else None
-                        ),
-                        provider_name=item.get("provider_name") or self.PROVIDER_NAME,
-                        warnings=tuple(item.get("warnings") or ()),
-                    )
-                    for item in cached
-                ]
 
-        target_count = max(1, min(3, alternatives + 1))
-        weight_tonnes = load_lb * _LB_TO_METRIC_TONNES if load_lb > 0 else None
-        straight_miles = haversine_miles(origin[0], origin[1], destination[0], destination[1])
+        def _lookup_cached() -> tuple[list[RawRoute], str | None] | None:
+            if not self.use_cache:
+                return None
+            return self._deserialize_routes(cache.get(cache_key))
 
-        deadline = time.monotonic() + self.total_budget_seconds
-        timings: list[dict[str, Any]] = []
-        distinct: list[RawRoute] = []
-        partial_warning: str | None = None
-        first_error: Exception | None = None
+        cached_hit = _lookup_cached()
+        if cached_hit is not None:
+            routes, cached_warning = cached_hit
+            self.last_request_timings = []
+            self.last_partial_warning = cached_warning
+            record_ors_telemetry(
+                endpoint="directions",
+                url_path=url_path,
+                http_method="POST",
+                variant="cache",
+                status_code=200,
+                duration_ms=0.0,
+                attempt=0,
+                is_cache_hit=True,
+                success=True,
+            )
+            return routes
 
-        # 1. On short corridors (<60 mi straight-line), try ORS alternative_routes first
-        if straight_miles < _SHORT_ROUTE_ALTERNATIVES_MAX_MILES and target_count > 1:
-            try:
-                alt_routes = self._fetch_variant(
-                    origin,
-                    destination,
-                    preference="recommended",
-                    label_prefix="HGV Recommended",
-                    weight_tonnes=weight_tonnes,
-                    deadline=deadline,
-                    timings_sink=timings,
-                    alternative_routes={
-                        "target_count": target_count,
-                        "weight_factor": 1.6,
-                        "share_factor": 0.6,
-                    },
-                )
-                self._deduplicate_append(distinct, alt_routes, target_count)
-            except (ProviderTimeoutError, RateLimitError, ProviderAuthError, ProviderError) as exc:
-                first_error = first_error or exc
-                if isinstance(exc, ProviderAuthError):
-                    raise
+        def _compute_routes() -> dict[str, Any]:
+            target_count = max(1, min(3, alternatives + 1))
+            max_variants = max(
+                1, min(3, int(getattr(settings, "ORS_MAX_DIRECTIONS_VARIANTS", 2)))
+            )
+            primary_goal = min(target_count, max_variants)
+            weight_tonnes = load_lb * _LB_TO_METRIC_TONNES if load_lb > 0 else None
+            straight_miles = haversine_miles(
+                origin[0], origin[1], destination[0], destination[1]
+            )
 
-        # 2. Query fast HGV preference variants first (recommended + shortest concurrently at <= 2)
-        saw_timeout = False
-        if len(distinct) < target_count:
-            pref_specs = [
-                ("recommended", "HGV Recommended"),
-                ("shortest", "HGV Shortest"),
-            ]
-            first_batch = pref_specs[: min(2, target_count)]
-            if self.max_workers > 1 and self._client is None and len(first_batch) > 1:
-                pool = ThreadPoolExecutor(max_workers=self.max_workers)
+            deadline = time.monotonic() + self.total_budget_seconds
+            timings: list[dict[str, Any]] = []
+            call_counter = (threading.Lock(), [0])
+            distinct: list[RawRoute] = []
+            partial_warning: str | None = None
+            first_error: Exception | None = None
+            saw_timeout = False
+            saw_rate_limit = False
+
+            # 1. On short corridors (<60 mi straight-line), try ORS alternative_routes first (1 call)
+            if straight_miles < _SHORT_ROUTE_ALTERNATIVES_MAX_MILES and target_count > 1:
                 try:
-                    futures = {
-                        pool.submit(
-                            self._fetch_variant,
-                            origin,
-                            destination,
-                            preference=spec[0],
-                            label_prefix=spec[1],
-                            weight_tonnes=weight_tonnes,
-                            deadline=deadline,
-                            timings_sink=timings,
-                        ): spec[0]
-                        for spec in first_batch
-                    }
-                    pending = set(futures.keys())
-                    while pending:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            saw_timeout = True
-                            break
-                        done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
-                        if not done:
-                            saw_timeout = True
-                            break
-                        for fut in done:
-                            try:
-                                res = fut.result()
-                                self._deduplicate_append(distinct, res, target_count)
-                            except Exception as exc:  # noqa: BLE001
-                                first_error = first_error or exc
-                                if isinstance(exc, ProviderTimeoutError):
-                                    saw_timeout = True
-                finally:
-                    pool.shutdown(wait=False, cancel_futures=True)
-            else:
-                for spec in first_batch:
-                    if time.monotonic() >= deadline:
+                    alt_routes = self._fetch_variant(
+                        origin,
+                        destination,
+                        preference="recommended",
+                        label_prefix="HGV Recommended",
+                        weight_tonnes=weight_tonnes,
+                        deadline=deadline,
+                        timings_sink=timings,
+                        alternative_routes={
+                            "target_count": target_count,
+                            "weight_factor": 1.6,
+                            "share_factor": 0.6,
+                        },
+                        call_counter=call_counter,
+                    )
+                    self._deduplicate_append(distinct, alt_routes, target_count)
+                except (ProviderTimeoutError, RateLimitError, ProviderAuthError, ProviderError) as exc:
+                    first_error = first_error or exc
+                    if isinstance(exc, ProviderAuthError):
+                        raise
+                    if isinstance(exc, RateLimitError):
+                        saw_rate_limit = True
+                    elif isinstance(exc, ProviderTimeoutError):
                         saw_timeout = True
-                        break
+
+            # 2. Query fast HGV preference variants (1-2 calls total for normal trips; no 'fastest')
+            if len(distinct) < primary_goal and not saw_rate_limit and call_counter[1][0] < 3:
+                if distinct:
+                    # Short corridor returned only 1 route from alternative_routes -> add shortest (2nd call total)
+                    pref_specs = [("shortest", "HGV Shortest")]
+                elif target_count == 1:
+                    pref_specs = [("recommended", "HGV Recommended")]
+                else:
+                    pref_specs = [
+                        ("recommended", "HGV Recommended"),
+                        ("shortest", "HGV Shortest"),
+                    ]
+
+                if self.max_workers > 1 and self._client is None and len(pref_specs) > 1:
+                    pool = ThreadPoolExecutor(max_workers=self.max_workers)
                     try:
-                        res = self._fetch_variant(
+                        futures = {
+                            pool.submit(
+                                self._fetch_variant,
+                                origin,
+                                destination,
+                                preference=spec[0],
+                                label_prefix=spec[1],
+                                weight_tonnes=weight_tonnes,
+                                deadline=deadline,
+                                timings_sink=timings,
+                                call_counter=call_counter,
+                            ): spec[0]
+                            for spec in pref_specs
+                        }
+                        calls = len(futures)
+                        del calls
+                        pending = set(futures.keys())
+                        while pending:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                saw_timeout = True
+                                break
+                            done, pending = wait(
+                                pending, timeout=rem, return_when=FIRST_COMPLETED
+                            )
+                            if not done:
+                                saw_timeout = True
+                                break
+                            for fut in done:
+                                try:
+                                    res = fut.result()
+                                    self._deduplicate_append(distinct, res, target_count)
+                                except Exception as exc:  # noqa: BLE001
+                                    first_error = first_error or exc
+                                    if isinstance(exc, ProviderAuthError):
+                                        raise
+                                    if isinstance(exc, ProviderTimeoutError):
+                                        saw_timeout = True
+                                    elif isinstance(exc, RateLimitError):
+                                        saw_rate_limit = True
+                    finally:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                else:
+                    for spec in pref_specs:
+                        if time.monotonic() >= deadline or saw_rate_limit or call_counter[1][0] >= 3:
+                            if time.monotonic() >= deadline:
+                                saw_timeout = True
+                            break
+                        try:
+                            res = self._fetch_variant(
+                                origin,
+                                destination,
+                                preference=spec[0],
+                                label_prefix=spec[1],
+                                weight_tonnes=weight_tonnes,
+                                deadline=deadline,
+                                timings_sink=timings,
+                                call_counter=call_counter,
+                            )
+                            self._deduplicate_append(distinct, res, target_count)
+                        except (ProviderTimeoutError, RateLimitError, ProviderAuthError, ProviderError) as exc:
+                            first_error = first_error or exc
+                            if isinstance(exc, ProviderAuthError):
+                                raise
+                            if isinstance(exc, RateLimitError):
+                                saw_rate_limit = True
+                                break
+                            if isinstance(exc, ProviderTimeoutError):
+                                saw_timeout = True
+
+            # 3. Optional non-highway alternative ONLY if fewer than 2 distinct routes exist
+            if (
+                len(distinct) < min(2, target_count)
+                and target_count > 1
+                and not saw_rate_limit
+                and not saw_timeout
+                and call_counter[1][0] < 3
+            ):
+                if time.monotonic() + 1.0 < deadline:
+                    try:
+                        no_hwy = self._fetch_variant(
                             origin,
                             destination,
-                            preference=spec[0],
-                            label_prefix=spec[1],
+                            preference="recommended",
+                            label_prefix="HGV Non-Highway",
                             weight_tonnes=weight_tonnes,
                             deadline=deadline,
                             timings_sink=timings,
+                            avoid_features=["highways"],
+                            call_counter=call_counter,
                         )
-                        self._deduplicate_append(distinct, res, target_count)
+                        self._deduplicate_append(distinct, no_hwy, target_count)
                     except (ProviderTimeoutError, RateLimitError, ProviderAuthError, ProviderError) as exc:
                         first_error = first_error or exc
                         if isinstance(exc, ProviderAuthError):
                             raise
-                        if isinstance(exc, ProviderTimeoutError):
+                        if isinstance(exc, RateLimitError):
+                            saw_rate_limit = True
+                        elif isinstance(exc, ProviderTimeoutError):
                             saw_timeout = True
+                elif distinct:
+                    saw_timeout = True
 
-        # 3. Avoid highways before trying 'fastest' (public HGV 'fastest' often times out on long routes)
-        if len(distinct) < target_count and target_count > 1:
-            if time.monotonic() + 1.0 < deadline:
-                try:
-                    no_hwy = self._fetch_variant(
-                        origin,
-                        destination,
-                        preference="recommended",
-                        label_prefix="HGV Non-Highway",
-                        weight_tonnes=weight_tonnes,
-                        deadline=deadline,
-                        timings_sink=timings,
-                        avoid_features=["highways"],
-                    )
-                    self._deduplicate_append(distinct, no_hwy, target_count)
-                except (ProviderTimeoutError, RateLimitError, ProviderAuthError, ProviderError) as exc:
-                    first_error = first_error or exc
-                    if isinstance(exc, ProviderAuthError):
-                        raise
-                    if isinstance(exc, ProviderTimeoutError):
-                        saw_timeout = True
-            elif distinct:
-                saw_timeout = True
+            total_calls = call_counter[1][0]
+            summary_msg = f"[ORS request summary] total_outgoing_directions_calls={total_calls} routes_kept={len(distinct)}"
+            print(summary_msg, flush=True)
+            logger.info(summary_msg)
 
-        # 4. Last fallback variant: 'fastest' only if we still need more distinct routes and have budget
-        if len(distinct) < target_count and target_count > 2:
-            if time.monotonic() + 1.0 < deadline:
-                try:
-                    fastest_routes = self._fetch_variant(
-                        origin,
-                        destination,
-                        preference="fastest",
-                        label_prefix="HGV Fastest",
-                        weight_tonnes=weight_tonnes,
-                        deadline=deadline,
-                        timings_sink=timings,
-                    )
-                    self._deduplicate_append(distinct, fastest_routes, target_count)
-                except (ProviderTimeoutError, RateLimitError, ProviderAuthError, ProviderError) as exc:
-                    first_error = first_error or exc
-                    if isinstance(exc, ProviderAuthError):
-                        raise
-                    if isinstance(exc, ProviderTimeoutError):
-                        saw_timeout = True
-            elif distinct:
-                saw_timeout = True
+            if distinct and (saw_timeout or (first_error is not None and len(distinct) < primary_goal)):
+                partial_warning = (
+                    "An optional OpenRouteService route variant did not complete; "
+                    "showing available route(s)."
+                )
 
-        if saw_timeout and distinct and len(distinct) < target_count:
-            partial_warning = (
-                "Timed out waiting for all OpenRouteService variants; "
-                "showing partial routes obtained within budget."
+            if not distinct:
+                if first_error is not None:
+                    raise first_error
+                raise NoRouteFoundError("No truck routes returned by OpenRouteService.")
+
+            serialized = self._serialize_routes(distinct, partial_warning)
+            if self.use_cache and distinct:
+                cache.set(cache_key, serialized, timeout=_route_cache_ttl())
+
+            return {
+                "routes": distinct,
+                "partial_warning": partial_warning,
+                "timings": timings,
+            }
+
+        def _lookup_for_singleflight() -> dict[str, Any] | None:
+            res = _lookup_cached()
+            if res is None:
+                return None
+            return {
+                "routes": res[0],
+                "partial_warning": res[1],
+                "timings": [],
+            }
+
+        result_bundle, coalesced = execute_singleflight(
+            cache_key,
+            _compute_routes,
+            cache_lookup_fn=_lookup_for_singleflight,
+            use_redis_lock=self.use_cache,
+            telemetry_endpoint="directions",
+            url_path=url_path,
+        )
+        if coalesced:
+            record_ors_telemetry(
+                endpoint="directions",
+                url_path=url_path,
+                http_method="POST",
+                variant="singleflight",
+                status_code=200,
+                duration_ms=0.0,
+                attempt=0,
+                is_cache_hit=True,
+                success=True,
             )
 
-        self.last_request_timings = timings
-        self.last_partial_warning = partial_warning if distinct else None
-
-        if not distinct:
-            if first_error is not None:
-                raise first_error
-            raise NoRouteFoundError("No truck routes returned by OpenRouteService.")
-
-        if self.use_cache and not partial_warning:
-            cache.set(
-                cache_key,
-                [
-                    {
-                        "route_id": r.route_id,
-                        "summary": r.summary,
-                        "distance_miles": r.distance_miles,
-                        "duration_seconds": r.duration_seconds,
-                        "coordinates": r.coordinates,
-                        "distance_duration_profile": r.distance_duration_profile,
-                        "provider_name": r.provider_name,
-                        "warnings": list(r.warnings),
-                    }
-                    for r in distinct
-                ],
-                timeout=ROUTE_CACHE_TTL_SECONDS,
-            )
-
-        return distinct
+        self.last_request_timings = list(result_bundle.get("timings") or ())
+        self.last_partial_warning = result_bundle.get("partial_warning")
+        return list(result_bundle["routes"])
