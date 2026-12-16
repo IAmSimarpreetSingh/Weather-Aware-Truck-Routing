@@ -217,17 +217,20 @@ def _parse_retry_after_seconds(
     return None
 
 
-def _classify_heigit_429(
+def _classify_rate_limit_429(
     response: httpx.Response,
     rl_remaining: int | None,
     retry_after: int | None,
+    *,
+    is_ors: bool = True,
 ) -> str:
     snippet = response.text[:300].lower()
-    if any(tok in snippet for tok in ("quota", "daily limit", "quota exceeded")):
-        return "HEIGIT_API_QUOTA_EXCEEDED"
-    if rl_remaining is not None and rl_remaining <= 0 and (retry_after or 0) > 120:
-        return "HEIGIT_API_QUOTA_EXCEEDED"
-    return "HEIGIT_UPSTREAM_429"
+    is_quota = any(
+        tok in snippet for tok in ("quota", "daily limit", "quota exceeded", "daily api")
+    ) or (rl_remaining is not None and rl_remaining <= 0 and (retry_after or 0) > 120)
+    if is_ors:
+        return "HEIGIT_API_QUOTA_EXCEEDED" if is_quota else "HEIGIT_UPSTREAM_429"
+    return "PROVIDER_QUOTA_EXCEEDED" if is_quota else "PROVIDER_UPSTREAM_429"
 
 
 def request_json_with_retry(
@@ -450,7 +453,14 @@ def request_json_with_retry(
 
             if response.status_code == 429:
                 retry_after = _parse_retry_after_seconds(response.headers)
-                err_cat = _classify_heigit_429(response, rl_remaining, retry_after)
+                is_ors = bool(
+                    rate_limit_endpoint is not None
+                    or "openrouteservice" in provider_label.lower()
+                    or "heigit" in provider_label.lower()
+                )
+                err_cat = _classify_rate_limit_429(
+                    response, rl_remaining, retry_after, is_ors=is_ors
+                )
                 _emit_telemetry(
                     ok=False,
                     limited=True,
@@ -466,7 +476,7 @@ def request_json_with_retry(
                 )
 
                 can_retry_429 = (
-                    err_cat != "HEIGIT_API_QUOTA_EXCEEDED"
+                    err_cat not in {"HEIGIT_API_QUOTA_EXCEEDED", "PROVIDER_QUOTA_EXCEEDED"}
                     and attempt < max_429
                     and elapsed_s <= 0.5 * read_timeout
                     and (retry_after is None or retry_after <= 10)
@@ -476,20 +486,28 @@ def request_json_with_retry(
                     delay = min(10.0, base_wait + random.uniform(0.0, 0.25))
                     time.sleep(delay)
                     last_exc = RateLimitError(
-                        "HeiGIT OpenRouteService returned HTTP 429 rate limit.",
+                        f"{provider_label} returned HTTP 429 rate limit.",
                         status_code=429,
                         provider_label=provider_label,
                         retry_after_seconds=retry_after,
                         error_category=err_cat,
                         rate_limit_source=err_cat,
-                        reached_heigit=True,
+                        reached_heigit=is_ors,
                     )
                     continue
 
                 if rate_limit_endpoint and set_ors_cooldown is not None:
-                    cooldown_s = min(30.0, float(retry_after)) if retry_after else 5.0
+                    cooldown_s = min(60.0, float(retry_after)) if retry_after else 5.0
                     set_ors_cooldown(rate_limit_endpoint, cooldown_s)
-                if err_cat == "HEIGIT_API_QUOTA_EXCEEDED":
+
+                if not is_ors:
+                    if err_cat == "PROVIDER_QUOTA_EXCEEDED":
+                        msg = f"{provider_label} {operation} API quota exceeded."
+                    elif retry_after:
+                        msg = f"{provider_label} {operation} rate limit reached, try again in {retry_after} s."
+                    else:
+                        msg = f"{provider_label} {operation} rate limit reached, try again in a minute."
+                elif err_cat == "HEIGIT_API_QUOTA_EXCEEDED":
                     msg = "OpenRouteService API quota exceeded."
                 elif retry_after:
                     msg = f"Routing provider (HeiGIT) rate limit reached, try again in {retry_after} s."
@@ -502,7 +520,7 @@ def request_json_with_retry(
                     retry_after_seconds=retry_after,
                     error_category=err_cat,
                     rate_limit_source=err_cat,
-                    reached_heigit=True,
+                    reached_heigit=is_ors,
                 )
 
             if response.status_code == 410 or _looks_like_html(response):

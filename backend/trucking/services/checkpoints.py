@@ -31,7 +31,7 @@ def default_interval_miles(total_miles: float) -> float:
 def build_checkpoints(
     coords: Sequence[LatLon],
     interval_miles: float | None = None,
-    max_checkpoints: int | None = 12,
+    max_checkpoints: int | None = 8,
 ) -> list[Checkpoint]:
     """Place checkpoints at origin, every N miles, and destination with cell lengths."""
     if not coords:

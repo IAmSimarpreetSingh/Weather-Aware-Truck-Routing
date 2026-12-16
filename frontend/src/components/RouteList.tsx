@@ -149,6 +149,12 @@ export function RouteList({
         </div>
       )}
 
+      {analysis.weather_unavailable && (
+        <div className="alert alert-warning" role="status">
+          <strong>Weather unavailable:</strong> Live weather forecast could not be loaded right now; routes are shown without weather risk scoring.
+        </div>
+      )}
+
       {(providerLabel || analysis.warnings.length > 0) && (
         <div
           className={`alert ${

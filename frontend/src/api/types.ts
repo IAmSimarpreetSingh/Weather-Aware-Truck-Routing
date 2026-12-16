@@ -92,6 +92,7 @@ export interface AnalyzeResponse {
   wind_basis: "gust_max" | "sustained";
   recommended_route_id: string | null;
   no_safe_route: boolean;
+  weather_unavailable?: boolean;
   recommendation_reason: string;
   warnings: string[];
   meta: {

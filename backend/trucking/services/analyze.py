@@ -18,6 +18,9 @@ from ..providers.base import (
     GeocodeCandidate,
     GeocodingProvider,
     NoRouteFoundError,
+    ProviderError,
+    ProviderTimeoutError,
+    RateLimitError,
     RoutingProvider,
     WeatherProvider,
 )
@@ -249,9 +252,23 @@ def analyze_trip(
     )
 
     t_weather0 = time.perf_counter()
-    forecasts_by_coord = weather_inst.fetch_hourly(
-        all_weather_points, forecast_days=needed_days
-    )
+    weather_unavailable = False
+    weather_warning: str | None = None
+    try:
+        forecasts_by_coord = weather_inst.fetch_hourly(
+            all_weather_points, forecast_days=needed_days
+        )
+    except (RateLimitError, ProviderTimeoutError, ProviderError) as exc:
+        weather_unavailable = True
+        forecasts_by_coord = {}
+        weather_warning = (
+            f"Weather forecasts temporarily unavailable ({exc}); "
+            "showing routes without weather risk scoring."
+        )
+        logger.warning(
+            "Weather fetch failed cleanly; continuing without weather scoring: %s",
+            exc,
+        )
     weather_ms = (time.perf_counter() - t_weather0) * 1000.0
 
     t_score0 = time.perf_counter()
@@ -273,7 +290,7 @@ def analyze_trip(
                 sample_wg = None
                 sample_rain = None
                 sample_snow = None
-                beyond = eta_utc > horizon_end_utc
+                beyond = False if weather_unavailable else (eta_utc > horizon_end_utc)
             else:
                 sample = interpolate_weather_at_eta(
                     eta_utc=eta_utc,
@@ -369,11 +386,13 @@ def analyze_trip(
     routing_provider = "openrouteservice"
 
     trip_warnings: list[str] = list(route_warnings)
+    if weather_warning:
+        trip_warnings.append(weather_warning)
     if len(routes_to_evaluate) == 1:
         trip_warnings.append(
             "Only 1 distinct route found from OpenRouteService."
         )
-    if any_beyond_horizon:
+    if any_beyond_horizon and not weather_unavailable:
         trip_warnings.append(
             f"Some later checkpoints arrive beyond the {horizon_days}-day forecast horizon "
             "and are marked unknown."
@@ -421,6 +440,7 @@ def analyze_trip(
         "wind_basis": wind_basis,
         "recommended_route_id": ranking.recommended_route_id,
         "no_safe_route": ranking.no_safe_route,
+        "weather_unavailable": weather_unavailable,
         "recommendation_reason": ranking.reason,
         "warnings": trip_warnings,
         "meta": {

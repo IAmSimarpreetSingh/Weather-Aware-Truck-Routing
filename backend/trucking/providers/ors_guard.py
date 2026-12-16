@@ -167,10 +167,10 @@ def check_and_consume_ors_rate_limit(
             cd_active = False
             if cd_val is not None:
                 try:
-                    cd_until = float(cd_val)
+                    cd_until = min(float(cd_val), now + 60.0)
                     if cd_until > now:
                         cd_active = True
-                        wait_s = max(1, int(cd_until - now + 0.999))
+                        wait_s = max(1, min(60, int(cd_until - now + 0.999)))
                         return RateLimitCheckResult(
                             allowed=False,
                             mode="redis_global",
@@ -219,7 +219,7 @@ def check_and_consume_ors_rate_limit(
     limiter_status = "redis_error" if had_redis_error else "process_local_not_global"
     cutoff = now - 60.0
     with _LOCAL_LOCK:
-        cd_until = _LOCAL_COOLDOWNS.get(endpoint, 0.0)
+        cd_until = min(_LOCAL_COOLDOWNS.get(endpoint, 0.0), now + 60.0)
         if cd_until > now:
             return RateLimitCheckResult(
                 allowed=False,
@@ -228,7 +228,7 @@ def check_and_consume_ors_rate_limit(
                 redis_cooldown_status="unavailable",
                 current_count=len(_LOCAL_WINDOWS.get(endpoint, ())),
                 limit=limit,
-                retry_after_seconds=max(1, int(cd_until - now + 0.999)),
+                retry_after_seconds=max(1, min(60, int(cd_until - now + 0.999))),
                 error_category="APP_RATE_LIMIT",
                 rate_limit_source="APP_RATE_LIMIT",
             )
@@ -300,7 +300,7 @@ def set_ors_cooldown(
     redis_client: Any | None = None,
     now_ts: float | None = None,
 ) -> None:
-    """Propagate an upstream 429 cooldown across workers when Redis is available."""
+    """Propagate an upstream 429 cooldown across workers when Redis is available (max 60s)."""
     bounded = max(1.0, min(60.0, float(seconds)))
     now = time.time() if now_ts is None else now_ts
     until = now + bounded
@@ -308,12 +308,31 @@ def set_ors_cooldown(
     client = redis_client if redis_client is not None else get_redis_client()
     if client is not None:
         try:
-            client.set(f"ors:cooldown:{endpoint}", f"{until:.3f}", ex=int(bounded) + 1)
+            client.set(f"ors:cooldown:{endpoint}", f"{until:.3f}", ex=min(60, int(bounded)))
         except Exception as exc:  # noqa: BLE001
             logger.warning("Redis cooldown write failed: %s", type(exc).__name__)
 
     with _LOCAL_LOCK:
-        _LOCAL_COOLDOWNS[endpoint] = max(_LOCAL_COOLDOWNS.get(endpoint, 0.0), until)
+        _LOCAL_COOLDOWNS[endpoint] = min(now + 60.0, max(_LOCAL_COOLDOWNS.get(endpoint, 0.0), until))
+
+
+def clear_ors_cooldowns(*, redis_client: Any | None = None) -> dict[str, Any]:
+    """Clear stored ORS cooldowns in-memory and in Redis (never waits on stale blocks)."""
+    with _LOCAL_LOCK:
+        cleared_local = len(_LOCAL_COOLDOWNS)
+        _LOCAL_COOLDOWNS.clear()
+
+    cleared_redis = 0
+    client = redis_client if redis_client is not None else get_redis_client()
+    if client is not None:
+        for ep in ("directions", "geocode"):
+            try:
+                deleted = client.delete(f"ors:cooldown:{ep}")
+                cleared_redis += int(deleted or 0)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Redis cooldown clear failed for %s: %s", ep, type(exc).__name__)
+
+    return {"cleared_local": cleared_local, "cleared_redis": cleared_redis}
 
 
 def get_rate_limit_status() -> dict[str, Any]:

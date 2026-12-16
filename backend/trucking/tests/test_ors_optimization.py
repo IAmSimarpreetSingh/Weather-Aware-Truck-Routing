@@ -94,6 +94,15 @@ class FakeRedis:
             self._purge_if_expired(key)
             return 1 if key in self._store else 0
 
+    def delete(self, *keys: str) -> int:
+        with self._lock:
+            removed = 0
+            for key in keys:
+                if key in self._store:
+                    self._store.pop(key, None)
+                    removed += 1
+            return removed
+
     def eval(self, script: str, numkeys: int, *args):
         key = args[0]
         with self._lock:
@@ -621,9 +630,9 @@ def test_error_classification_and_diagnostic_logging(caplog) -> None:
 def test_long_route_checkpoints_capped_and_429_three_retries_backoff() -> None:
     from trucking.services.checkpoints import build_checkpoints
 
-    # 1. ~800-mile Dallas -> Denver polyline caps automatic checkpoints at 12 locally
+    # 1. ~800-mile Dallas -> Denver polyline caps automatic checkpoints at 8 locally
     cps = build_checkpoints([(32.7767, -96.797), (39.7392, -104.9903)])
-    assert len(cps) == 12
+    assert len(cps) == 8
     assert cps[0].mile == 0.0
     assert abs(sum(cp.cell_miles for cp in cps) - cps[-1].mile) < 1e-2
 
@@ -655,5 +664,115 @@ def test_long_route_checkpoints_capped_and_429_three_retries_backoff() -> None:
     assert len(waits) == 3
     assert waits[0] >= 1.0 and waits[1] >= 2.0 and waits[2] >= 4.0
     assert rl_exc.value.status_code == 429
+
+
+def test_openmeteo_429_labeling_cache_6h_025_and_graceful_fallback() -> None:
+    from django.core.management import call_command
+
+    from trucking.providers.openmeteo import (
+        WEATHER_CACHE_TTL_SECONDS,
+        OpenMeteoWeatherProvider,
+        round_weather_coord,
+    )
+    from trucking.providers.ors_guard import clear_ors_cooldowns, set_ors_cooldown
+    from trucking.services.analyze import PlaceInput, analyze_trip
+
+    # 1. Cooldowns capped <= 60s and cleared by clear_ors_cooldowns / clear_cooldown
+    fake_redis = FakeRedis()
+    set_ors_cooldown("directions", 999.0, redis_client=fake_redis, now_ts=1000.0)
+    res_cd = check_and_consume_ors_rate_limit(
+        "directions", redis_client=fake_redis, now_ts=1005.0
+    )
+    assert res_cd.allowed is False
+    assert res_cd.retry_after_seconds <= 55
+    cleared = clear_ors_cooldowns(redis_client=fake_redis)
+    assert cleared["cleared_local"] >= 1 and cleared["cleared_redis"] >= 1
+    assert (
+        check_and_consume_ors_rate_limit(
+            "directions", redis_client=fake_redis, now_ts=1005.0
+        ).allowed
+        is True
+    )
+    call_command("clear_cooldown")
+
+    # 2. Weather dedupe at 0.25 degrees and 6h cache TTL
+    assert WEATHER_CACHE_TTL_SECONDS == 6 * 3600
+    assert round_weather_coord(32.7767, -96.797) == (32.75, -96.75)
+
+    # 3. Open-Meteo 429 must never be mislabeled as OpenRouteService:
+    #    - transient rate limit retries once (2 attempts)
+    #    - daily quota limit fails fast without retrying and says Open-Meteo
+    minutely_calls = 0
+
+    def om_minutely_429(req: httpx.Request) -> httpx.Response:
+        nonlocal minutely_calls
+        minutely_calls += 1
+        return httpx.Response(
+            429,
+            json={"error": True, "reason": "Minutely API request limit exceeded."},
+        )
+
+    with (
+        patch("trucking.providers.base.time.sleep"),
+        httpx.Client(transport=httpx.MockTransport(om_minutely_429)) as om_client,
+    ):
+        om = OpenMeteoWeatherProvider(client=om_client, use_cache=False)
+        with pytest.raises(RateLimitError) as om_min_exc:
+            om.fetch_hourly([(32.77, -96.79)], forecast_days=3)
+    assert minutely_calls == 2  # initial + 1 retry
+    assert "Open-Meteo" in str(om_min_exc.value)
+    assert "OpenRouteService" not in str(om_min_exc.value)
+    assert om_min_exc.value.error_category == "PROVIDER_UPSTREAM_429"
+    assert om_min_exc.value.reached_heigit is False
+
+    def om_429(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": True, "reason": "Daily API request limit exceeded."},
+        )
+
+    with (
+        patch("trucking.providers.base.time.sleep"),
+        httpx.Client(transport=httpx.MockTransport(om_429)) as om_client,
+    ):
+        om = OpenMeteoWeatherProvider(client=om_client, use_cache=False)
+        with pytest.raises(RateLimitError) as om_exc:
+            om.fetch_hourly([(32.77, -96.79)], forecast_days=3)
+    assert "Open-Meteo" in str(om_exc.value)
+    assert "OpenRouteService" not in str(om_exc.value)
+    assert om_exc.value.error_category == "PROVIDER_QUOTA_EXCEEDED"
+    assert om_exc.value.reached_heigit is False
+
+    # 4. analyze_trip succeeds with weather_unavailable=True when Open-Meteo raises 429
+    rec_json = _ors_geojson(coords=[[-96.797, 32.7767], [-100.5, 36.2], [-104.9903, 39.7392]])
+    sho_json = _ors_geojson(coords=[[-96.797, 32.7767], [-102.0, 35.8], [-104.9903, 39.7392]])
+
+    def ors_ok(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        return httpx.Response(200, json=sho_json if body.get("preference") == "shortest" else rec_json)
+
+    dep_iso = (datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0) + timedelta(hours=2)).isoformat()
+    with (
+        patch("trucking.providers.base.time.sleep"),
+        httpx.Client(transport=httpx.MockTransport(ors_ok)) as ors_client,
+        httpx.Client(transport=httpx.MockTransport(om_429)) as om_client,
+    ):
+        router = OrsRoutingProvider(api_key="test-key", client=ors_client)
+        weather = OpenMeteoWeatherProvider(client=om_client, use_cache=False)
+        payload = analyze_trip(
+            origin_input=PlaceInput(label="Dallas, TX", lat=32.7767, lon=-96.797),
+            destination_input=PlaceInput(label="Denver, CO", lat=39.7392, lon=-104.9903),
+            departure_time_raw=dep_iso,
+            load_lb=42_000,
+            router=router,
+            weather_provider=weather,
+        )
+
+    assert payload["weather_unavailable"] is True
+    assert len(payload["routes"]) == 2
+    assert len(payload["routes"][0]["checkpoints"]) <= 8
+    assert all(cp["risk_label"] == "unknown" for cp in payload["routes"][0]["checkpoints"])
+    assert any("weather forecasts temporarily unavailable" in w.lower() for w in payload["warnings"])
+
 
 

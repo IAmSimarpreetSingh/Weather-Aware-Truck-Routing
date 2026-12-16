@@ -10,13 +10,13 @@ from django.core.cache import cache
 
 from .base import HourlyForecast, ProviderError, request_json_with_retry
 
-WEATHER_CACHE_TTL_SECONDS = 1800  # 30 minutes
+WEATHER_CACHE_TTL_SECONDS = 6 * 3600  # 6 hours
 OPENMETEO_CHUNK_SIZE = 50
 
 
 def round_weather_coord(lat: float, lon: float) -> tuple[float, float]:
-    """Round coordinates to 0.1 degrees for weather deduplication and cache keys."""
-    return (round(lat, 1), round(lon, 1))
+    """Round coordinates to 0.25 degrees for weather deduplication and cache keys."""
+    return (round(round(lat * 4.0) / 4.0, 2), round(round(lon * 4.0) / 4.0, 2))
 
 
 def _parse_iso_gmt(ts: str) -> datetime:
@@ -115,8 +115,8 @@ class OpenMeteoWeatherProvider:
         self, chunk: Sequence[tuple[float, float]], forecast_days: int
     ) -> list[HourlyForecast]:
         params = {
-            "latitude": ",".join(f"{lat:.1f}" for lat, _ in chunk),
-            "longitude": ",".join(f"{lon:.1f}" for _, lon in chunk),
+            "latitude": ",".join(f"{lat:.2f}" for lat, _ in chunk),
+            "longitude": ",".join(f"{lon:.2f}" for _, lon in chunk),
             "hourly": "wind_speed_10m,wind_gusts_10m,rain,snowfall",
             "wind_speed_unit": "mph",
             "precipitation_unit": "inch",
@@ -131,6 +131,8 @@ class OpenMeteoWeatherProvider:
                 params=params,
                 timeout=self.timeout,
                 connect_timeout=self.connect_timeout,
+                retries=1,
+                rate_limit_retries=1,
                 provider_label="Open-Meteo",
                 operation="weather",
             )
@@ -143,6 +145,8 @@ class OpenMeteoWeatherProvider:
                     params=params,
                     timeout=self.timeout,
                     connect_timeout=self.connect_timeout,
+                    retries=1,
+                    rate_limit_retries=1,
                     provider_label="Open-Meteo",
                     operation="weather",
                 )
@@ -178,7 +182,7 @@ class OpenMeteoWeatherProvider:
 
     @staticmethod
     def _cache_key(coord: tuple[float, float], forecast_days: int) -> str:
-        return f"weather:v1:{coord[0]:.1f}:{coord[1]:.1f}:{forecast_days}"
+        return f"weather:v2:{coord[0]:.2f}:{coord[1]:.2f}:{forecast_days}"
 
     @staticmethod
     def _serialize(forecast: HourlyForecast) -> dict[str, Any]:
